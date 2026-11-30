@@ -414,10 +414,36 @@ def stream_audio(rtp_sock, destinations, ulaw_data, repeat=1, ssrc=0x34A8129B):
         player.play(ulaw_data)
 
 
+def is_valid_ipv4_endpoint(ip: str) -> bool:
+    """Validates IPv4 string and strictly excludes dummy, loopback, and unroutable special ranges."""
+    if not ip or ":" in ip:
+        return False
+    parts = ip.strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    if any(n < 0 or n > 255 for n in nums):
+        return False
+    # Exclude dummy/special ranges:
+    if nums[0] == 0 or nums[0] == 127:  # 0.0.0.0, 127.0.0.0
+        return False
+    if nums[0] == 169 and nums[1] == 254:  # Link-local
+        return False
+    if nums[0] == 192 and nums[1] == 0 and nums[2] == 0:  # 192.0.0.0/24 (RFC 7335 CLAT dummy cellular address)
+        return False
+    if nums[0] >= 224:  # Multicast / Experimental
+        return False
+    return True
+
+
 def select_best_rtp_destination(sdp_text: str) -> list[tuple[str, int]]:
     """
     Parses SDP to extract audio stream endpoints.
-    Returns prioritized destinations [LAN, WAN] so initial talkspurts arrive immediately,
+    Correctly handles ICE candidates (host, srflx, relay) and default connection address (c=, m=).
+    Returns prioritized destinations [LAN, srflx, relay] so initial talkspurts arrive immediately,
     while symmetric RTP automatically locks onto the active socket once packets flow.
     """
     audio_section = sdp_text
@@ -425,32 +451,74 @@ def select_best_rtp_destination(sdp_text: str) -> list[tuple[str, int]]:
     if m_audio:
         audio_section = m_audio.group(1)
 
-    cand_matches = re.findall(r'a=candidate:\S+\s+1\s+(?:UDP|udp)\s+\d+\s+([^\s]+)\s+(\d+)', audio_section)
-    destinations = [(ip.strip(), int(port)) for ip, port in cand_matches]
+    # 1. Parse default connection line from c= and m=audio
+    c_match = re.search(r'c=IN\s+IP4\s+([0-9\.]+)', audio_section, re.IGNORECASE)
+    if not c_match:
+        c_match = re.search(r'c=IN\s+IP4\s+([0-9\.]+)', sdp_text, re.IGNORECASE)
+    m_match = re.search(r'm=audio\s+(\d+)', audio_section, re.IGNORECASE)
 
-    # Connection IP: check audio section first, fallback to session level
-    c_ip = re.search(r'c=IN\s+(?:IP4|IP6)\s+([^\r\n;]+)', audio_section)
-    if not c_ip:
-        c_ip = re.search(r'c=IN\s+(?:IP4|IP6)\s+([^\r\n;]+)', sdp_text)
+    default_c_ip = c_match.group(1).strip() if c_match else None
+    default_m_port = int(m_match.group(1)) if m_match else None
 
-    m_port = re.search(r'm=audio\s+(\d+)', audio_section)
-    if c_ip and m_port:
-        pair = (c_ip.group(1).strip(), int(m_port.group(1)))
-        if pair not in destinations:
-            destinations.append(pair)
+    # 2. Parse all component 1 (RTP) candidate lines
+    cand_lines = re.findall(
+        r'a=candidate:\S+\s+1\s+(?:UDP|udp)\s+\d+\s+([^\s]+)\s+(\d+)(?:[^\r\n]*typ\s+(\S+))?',
+        audio_section,
+        re.IGNORECASE
+    )
 
-    lan_dests = [d for d in destinations if d[0].startswith(("192.168.", "10.", "172."))]
-    wan_dests = [d for d in destinations if not d[0].startswith(("192.168.", "10.", "172."))]
+    lan = []
+    srflx = []
+    relays = []
+    wan_other = []
 
+    for ip, port_str, typ in cand_lines:
+        if not is_valid_ipv4_endpoint(ip):
+            continue
+        port = int(port_str)
+        typ = (typ or "").lower()
+        pair = (ip, port)
+        if "relay" in typ:
+            if pair not in relays:
+                relays.append(pair)
+        elif "srflx" in typ or "prflx" in typ:
+            if pair not in srflx:
+                srflx.append(pair)
+        elif ip.startswith(("192.168.", "10.", "172.")):
+            if pair not in lan:
+                lan.append(pair)
+        else:
+            if pair not in wan_other:
+                wan_other.append(pair)
+
+    # 3. Add default connection address (typically Flexisip media relay / TURN proxy)
+    if default_c_ip and default_m_port and is_valid_ipv4_endpoint(default_c_ip):
+        default_pair = (default_c_ip, default_m_port)
+        if default_pair not in relays and default_pair not in srflx and default_pair not in wan_other:
+            relays.append(default_pair)
+
+    # Build prioritized multi-armed destinations:
+    # We include LAN (if any), SRFLX (if any), and RELAYS (if any).
+    # Sending initial silence/greeting to all valid candidate types opens NAT pinholes in both directions
+    # and guarantees the media relay forwards audio to the phone immediately!
     res = []
-    if lan_dests:
-        res.append(lan_dests[0])
-    if wan_dests:
-        res.append(wan_dests[0])
-    if not res and destinations:
-        res = destinations[:1]
+    for p in lan:
+        if p not in res:
+            res.append(p)
+    for p in srflx:
+        if p not in res:
+            res.append(p)
+    for p in relays:
+        if p not in res:
+            res.append(p)
+    for p in wan_other:
+        if p not in res:
+            res.append(p)
 
-    print(f"🎯 Audio RTP initial endpoints: {res} (Direct + Relay dual-armed)")
+    if not res and default_c_ip and default_m_port:
+        res = [(default_c_ip, default_m_port)]
+
+    print(f"🎯 Audio RTP initial endpoints: {res} (Direct + Relay multi-armed)")
     return res
 
 
@@ -1080,9 +1148,16 @@ def _trigger_urgent_call_impl(
         # Linphone transmits RTP packets immediately upon answering.
         # Locking here prevents playing the initial greeting into a WAN blackhole or causing jitter gaps!
         # -------------------------------------------------------------
-        rtp_sock.settimeout(0.05)
+        # Active NAT Hole-Punching & Pre-Lock
+        outbound_hole_pkt = make_rtp_packet(1, 0, 0x34A8129B, b"\xff" * 160, marker=False)
+        rtp_sock.settimeout(0.04)
         prelock_start = time.time()
         while time.time() - prelock_start < 0.5:
+            for target_ip, target_port in list(destinations):
+                try:
+                    rtp_sock.sendto(outbound_hole_pkt, (target_ip, target_port))
+                except Exception:
+                    pass
             try:
                 data, s_addr = rtp_sock.recvfrom(2048)
                 if len(data) >= 12 and s_addr:
@@ -1539,13 +1614,26 @@ def handle_inbound_voice_session(rtp_sock, destinations, call_id, from_tag, to_t
         with _active_inbound_lock:
             return _active_inbound_call_id == call_id
 
-    # Pre-lock symmetric RTP: wait up to 0.8s for the phone's audio channel to open upon pickup
-    rtp_sock.settimeout(0.08)
+    # Active NAT Hole-Punching & Symmetric RTP Pre-Lock
+    hole_punch_pkt = make_rtp_packet(1, 0, 0x34A8129B, b"\xff" * 160, marker=False)
+    if tx_srtp:
+        try:
+            hole_punch_pkt = tx_srtp.protect(hole_punch_pkt)
+        except Exception:
+            pass
+
+    rtp_sock.settimeout(0.04)
     prelock_start = time.time()
     while time.time() - prelock_start < 0.8:
         if not is_current_call():
             rtp_sock.close()
             return
+        # Actively punch outbound NAT pinholes so firewalls/relays open bidirectional audio
+        for target_ip, target_port in list(destinations):
+            try:
+                rtp_sock.sendto(hole_punch_pkt, (target_ip, target_port))
+            except Exception:
+                pass
         try:
             data, s_addr = rtp_sock.recvfrom(2048)
             if handle_stun_packet(data, s_addr, rtp_sock):
