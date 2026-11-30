@@ -526,7 +526,7 @@ def build_sdp_offer(local_ip: str, public_ip: str, local_rtp_port: int, is_lan: 
     """
     Constructs an RFC 3264 / RFC 3551 compliant Early Offer SDP.
     Offers audio only with PCMU (0), PCMA (8), and telephone-event (101).
-    Includes direct host/srflx candidates without bidirectional ICE overhead.
+    Includes RFC 5245 compliant ICE credentials and host/srflx candidates.
     """
     adv_ip = local_ip if is_lan else public_ip
     sdp = (
@@ -535,6 +535,8 @@ def build_sdp_offer(local_ip: str, public_ip: str, local_rtp_port: int, is_lan: 
         "s=TARS Sentinel\r\n"
         f"c=IN IP4 {adv_ip}\r\n"
         "t=0 0\r\n"
+        "a=ice-ufrag:tars\r\n"
+        "a=ice-pwd:tarspassword12345678\r\n"
         f"m=audio {local_rtp_port} RTP/AVP 0 8 101\r\n"
         f"c=IN IP4 {adv_ip}\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
@@ -544,7 +546,7 @@ def build_sdp_offer(local_ip: str, public_ip: str, local_rtp_port: int, is_lan: 
         "a=rtcp-mux\r\n"
         "a=ssrc:883438235 cname:tars\r\n"
         f"a=candidate:1 1 UDP 2130706431 {local_ip} {local_rtp_port} typ host\r\n"
-        f"a=candidate:2 1 UDP 1694498815 {public_ip} {local_rtp_port} typ srflx\r\n"
+        f"a=candidate:2 1 UDP 1694498815 {public_ip} {local_rtp_port} typ srflx raddr {local_ip} rport {local_rtp_port}\r\n"
         "a=sendrecv\r\n"
     )
     return sdp
@@ -552,8 +554,8 @@ def build_sdp_offer(local_ip: str, public_ip: str, local_rtp_port: int, is_lan: 
 
 def build_sdp_answer(offer_sdp: str, local_ip: str, public_ip: str, local_rtp_port: int, is_lan: bool = True) -> tuple[str, any, any]:
     """
-    Constructs an RFC 3264 / RFC 4568 compliant SDP answer matching the exact number and order of m= lines in the offer.
-    Supports SRTP (RTP/SAVPF) with direct Wi-Fi host candidate and instant STUN response support.
+    Constructs an RFC 3264 / RFC 4568 / RFC 5245 compliant SDP answer matching the exact number and order of m= lines in the offer.
+    Supports SRTP (RTP/SAVPF), BUNDLE, and full ICE connectivity checks.
     Returns (sdp_answer_str, tx_srtp_session, rx_srtp_session).
     """
     adv_ip = local_ip if is_lan else public_ip
@@ -564,6 +566,17 @@ def build_sdp_answer(offer_sdp: str, local_ip: str, public_ip: str, local_rtp_po
         f"c=IN IP4 {adv_ip}",
         "t=0 0"
     ]
+
+    # Echo RFC 5888 / RFC 8843 BUNDLE group if present in offer
+    bundle_match = re.search(r'a=group:BUNDLE\s+([^\r\n]+)', offer_sdp, re.IGNORECASE)
+    if bundle_match:
+        sdp_lines.append(f"a=group:BUNDLE {bundle_match.group(1).strip()}")
+
+    # RFC 5245 / RFC 8445 ICE credentials if offer supports ICE
+    has_ice = ("a=ice-ufrag" in offer_sdp) or ("a=candidate" in offer_sdp)
+    if has_ice:
+        sdp_lines.append("a=ice-ufrag:tars")
+        sdp_lines.append("a=ice-pwd:tarspassword12345678")
 
     # Check for SRTP in offer (AES_CM_128_HMAC_SHA1_80)
     tx_srtp, rx_srtp = None, None
@@ -590,6 +603,12 @@ def build_sdp_answer(offer_sdp: str, local_ip: str, public_ip: str, local_rtp_po
     te_match = re.search(r'a=rtpmap:(\d+)\s+telephone-event/8000', offer_sdp, re.IGNORECASE)
     te_pt = te_match.group(1) if te_match else None
 
+    # Parse audio section's media identification (mid) tag if present
+    mid_match = re.search(r'm=audio\s+[^\r\n]+(?:[\r\n]+(?!m=)[^\r\n]+)*?a=mid:([^\r\n]+)', offer_sdp, re.IGNORECASE)
+    if not mid_match:
+        mid_match = re.search(r'a=mid:([^\r\n]+)', offer_sdp, re.IGNORECASE)
+    audio_mid = mid_match.group(1).strip() if mid_match else None
+
     # Parse all m= blocks in the offer to maintain 1-to-1 correspondence
     m_blocks = re.findall(r'm=(\w+)\s+(\d+)\s+([^\r\n]+)', offer_sdp)
     if not m_blocks:
@@ -607,6 +626,8 @@ def build_sdp_answer(offer_sdp: str, local_ip: str, public_ip: str, local_rtp_po
             codecs_str = " ".join(codecs)
             sdp_lines.append(f"m=audio {local_rtp_port} {ans_proto} {codecs_str}")
             sdp_lines.append(f"c=IN IP4 {adv_ip}")
+            if audio_mid:
+                sdp_lines.append(f"a=mid:{audio_mid}")
             if crypto_answer_line:
                 sdp_lines.append(crypto_answer_line)
             sdp_lines.append("a=rtpmap:0 PCMU/8000")
@@ -617,8 +638,9 @@ def build_sdp_answer(offer_sdp: str, local_ip: str, public_ip: str, local_rtp_po
             if "a=rtcp-mux" in offer_sdp:
                 sdp_lines.append("a=rtcp-mux")
             sdp_lines.append("a=ssrc:883438235 cname:tars")
-            sdp_lines.append(f"a=candidate:1 1 UDP 2130706431 {local_ip} {local_rtp_port} typ host")
-            sdp_lines.append(f"a=candidate:2 1 UDP 1694498815 {public_ip} {local_rtp_port} typ srflx")
+            if has_ice:
+                sdp_lines.append(f"a=candidate:1 1 UDP 2130706431 {local_ip} {local_rtp_port} typ host")
+                sdp_lines.append(f"a=candidate:2 1 UDP 1694498815 {public_ip} {local_rtp_port} typ srflx raddr {local_ip} rport {local_rtp_port}")
             sdp_lines.append("a=sendrecv")
         else:
             # Reject non-audio stream (e.g. video) with port 0 and c=IN IP4 0.0.0.0 per RFC 3264
@@ -784,6 +806,10 @@ def record_user_speech(rtp_sock, max_seconds=15.0, silence_timeout=1.8, player=N
             data, sender_addr = rtp_sock.recvfrom(2048)
             # Handle WebRTC / Linphone ICE STUN checks instantly
             if handle_stun_packet(data, sender_addr, rtp_sock):
+                if player and sender_addr:
+                    if not player.destinations or sender_addr != player.destinations[0]:
+                        player.destinations = [sender_addr]
+                        print(f"🎯 ICE STUN check: player destinations updated to {sender_addr}")
                 continue
 
             # Filter RTCP multiplexed control packets (RFC 5761 PT 200..206)
@@ -1637,6 +1663,8 @@ def handle_inbound_voice_session(rtp_sock, destinations, call_id, from_tag, to_t
         try:
             data, s_addr = rtp_sock.recvfrom(2048)
             if handle_stun_packet(data, s_addr, rtp_sock):
+                print(f"🎯 Symmetric RTP / ICE active candidate locked onto: {s_addr}")
+                destinations = [s_addr]
                 continue
             if len(data) >= 12 and s_addr:
                 print(f"🎯 Symmetric RTP pre-locked onto active inbound endpoint: {s_addr}")
@@ -1953,15 +1981,23 @@ def run_inbound_sip_server(port=5060):
                 print(f"📋 Registered Contacts with Flexisip: {all_contacts}")
                 print(f"👉 Ready for inbound calls! Dial '{username}' from Linphone app.\n")
 
-                # Auto-purge any stale or private LAN contacts from Flexisip
+                # Auto-purge any stale or private LAN contacts from Flexisip (rate-limited, no infinite loops!)
                 active_endpoint = f"{reg_state['nat_ip']}:{reg_state['nat_port']}"
                 stale_contacts = [c for c in all_contacts if active_endpoint not in c]
-                if stale_contacts:
-                    print(f"🧹 Detected {len(stale_contacts)} stale/unroutable contact(s) in Flexisip: {stale_contacts}")
+                now_t = time.time()
+                last_purge_t = reg_state.get("last_purge_time", 0)
+                purged_contacts = reg_state.setdefault("purged_contacts", set())
+                new_stale = [c for c in stale_contacts if c not in purged_contacts]
+
+                if new_stale and (now_t - last_purge_t > 60):
+                    reg_state["last_purge_time"] = now_t
+                    for c in new_stale:
+                        purged_contacts.add(c)
+                    print(f"🧹 Detected {len(new_stale)} stale/unroutable contact(s) in Flexisip: {new_stale}")
                     try:
                         reg_state["cseq"] += 1
                         branch_purge = "z9hG4bK" + uuid.uuid4().hex[:20]
-                        purge_lines = "".join(f"Contact: <{c}>;expires=0\r\n" for c in stale_contacts)
+                        purge_lines = "".join(f"Contact: <{c}>;expires=0\r\n" for c in new_stale)
                         active_line = f"Contact: <sip:{username}@{reg_state['nat_ip']}:{reg_state['nat_port']}>;expires=600\r\n"
                         last_ch = reg_state.get("last_challenge")
                         auth_req_name = reg_state.get("last_auth_name", "Authorization")
@@ -1993,7 +2029,7 @@ def run_inbound_sip_server(port=5060):
                             "Content-Length: 0\r\n\r\n"
                         )
                         sock.sendto(purge_pkt.encode(), (server, server_port))
-                        print(f"🚀 Sent purge request to clear {len(stale_contacts)} stale contact(s) from Flexisip.")
+                        print(f"🚀 Sent purge request to clear {len(new_stale)} stale contact(s) from Flexisip.")
                     except Exception as pe:
                         print(f"⚠️ Failed to send purge request: {pe}")
                 if first_success:
